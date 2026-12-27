@@ -2,6 +2,7 @@ import nonceFactory from "./gradual-nonce.js";
 
 const TENANT_ID = "688b1c42d1f8bff20fcac7a4";
 const TOP_HASH = "2571b4cbc6cc4e2bfe971dcfd708664ffde24f722d7a4c055d214f1153d0864b";
+const BADGES_HASH = "6f8a5e68a853536e5728d912ea57be2e6b82e0eaaedadfd0067e104b0c893843";
 const PAGE = 100;
 const MAX_SKIP = 2000;
 const RANK_API = "https://house-rank.vercel.app/api/members";
@@ -71,8 +72,8 @@ type RawRow = {
 
 type CacheSlot = { at: number; board: HouseBoard };
 const globalRef = globalThis as typeof globalThis & {
-  __arcHouseBoardV6?: CacheSlot;
-  __arcHouseFlightV6?: Promise<HouseBoard>;
+  __arcHouseBoardV7?: CacheSlot;
+  __arcHouseFlightV7?: Promise<HouseBoard>;
 };
 
 function sign(url: string): Record<string, string> {
@@ -92,10 +93,17 @@ function sign(url: string): Record<string, string> {
   return signHeader({ url, method: "GET", headers }).headers;
 }
 
-async function fetchPage(skip: number): Promise<RawRow[]> {
+async function fetchPage(skip: number, badgeId?: string): Promise<RawRow[]> {
+  const variables: Record<string, string | number | boolean> = {
+    tenantId: TENANT_ID,
+    skip,
+    limit: PAGE,
+    signedIn: false,
+  };
+  if (badgeId) variables.badgeId = badgeId;
   const qs = new URLSearchParams({
     operationName: "GetTopContributionStatistics",
-    variables: JSON.stringify({ tenantId: TENANT_ID, skip, limit: PAGE, signedIn: false }),
+    variables: JSON.stringify(variables),
     extensions: JSON.stringify({
       persistedQuery: { version: 1, sha256Hash: TOP_HASH },
     }),
@@ -230,7 +238,7 @@ function toMember(row: RawRow, teams: Map<string, string[]>): HouseMember | null
   const user = row.tenantUser;
   if (!user) return null;
   const name = user.displayName?.trim() || "Arc member";
-  const points = row.point ?? user.totalContributionPoints ?? 0;
+  const points = user.totalContributionPoints ?? row.point ?? 0;
   const nano = user.nanoId?.trim();
   const id = user.userId?.trim();
   const profile = nano
@@ -323,6 +331,54 @@ async function loadRankDirectory(): Promise<RankRow[]> {
   }
 }
 
+async function fetchBadgeIds(): Promise<string[]> {
+  const qs = new URLSearchParams({
+    operationName: "GetBadges",
+    variables: JSON.stringify({ tenantId: TENANT_ID }),
+    extensions: JSON.stringify({
+      persistedQuery: { version: 1, sha256Hash: BADGES_HASH },
+    }),
+  });
+  const url = `https://community.arc.io/api/graphql?${qs.toString()}`;
+  const res = await fetch(url, { headers: sign(url) });
+  if (!res.ok) return [];
+  const json = (await res.json()) as { data?: { badges?: { id?: string }[] } };
+  return (json.data?.badges ?? []).map((badge) => badge.id).filter((id): id is string => Boolean(id));
+}
+
+async function loadBadgeHolders(): Promise<RawRow[]> {
+  let badgeIds: string[] = [];
+  try {
+    badgeIds = await fetchBadgeIds();
+  } catch {
+    return [];
+  }
+  const collected: RawRow[][] = [];
+  let cursor = 0;
+  await Promise.all(
+    Array.from({ length: 3 }, async () => {
+      while (cursor < badgeIds.length) {
+        const index = cursor++;
+        const badgeId = badgeIds[index];
+        if (!badgeId) return;
+        const rows: RawRow[] = [];
+        for (let skip = 0; skip <= MAX_SKIP; skip += PAGE) {
+          let page: RawRow[] = [];
+          try {
+            page = await fetchPage(skip, badgeId);
+          } catch {
+            break;
+          }
+          rows.push(...page);
+          if (page.length < PAGE) break;
+        }
+        collected[index] = rows;
+      }
+    }),
+  );
+  return collected.flatMap((rows) => rows ?? []);
+}
+
 async function loadBoard(): Promise<HouseBoard> {
   const skips: number[] = [];
   for (let skip = 0; skip <= MAX_SKIP; skip += PAGE) skips.push(skip);
@@ -330,6 +386,7 @@ async function loadBoard(): Promise<HouseBoard> {
   let cursor = 0;
   const directoryPromise = loadRankDirectory();
   const teamsPromise = loadTeamRoles();
+  const badgePromise = loadBadgeHolders();
   const workers = Array.from({ length: 6 }, async () => {
     while (cursor < skips.length) {
       const index = cursor++;
@@ -338,9 +395,12 @@ async function loadBoard(): Promise<HouseBoard> {
       pages[index] = await fetchPage(skip);
     }
   });
-  const [teams, directory] = await Promise.all([teamsPromise, directoryPromise, Promise.all(workers)]).then(
-    ([teamMap, rows]) => [teamMap, rows] as const,
-  );
+  const [teams, directory, badgeRows] = await Promise.all([
+    teamsPromise,
+    directoryPromise,
+    badgePromise,
+    Promise.all(workers),
+  ]).then(([teamMap, rows, badges]) => [teamMap, rows, badges] as const);
 
   const seen = new Set<string>();
   const members: HouseMember[] = [];
@@ -353,6 +413,14 @@ async function loadBoard(): Promise<HouseBoard> {
       seen.add(key);
       members.push(member);
     }
+  }
+  for (const row of badgeRows) {
+    const member = toMember(row, teams);
+    if (!member) continue;
+    const key = row.userId || row.tenantUser?.userId || member.profile;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    members.push(member);
   }
   for (const row of directory) {
     const key = row.userId?.trim();
@@ -374,20 +442,20 @@ async function loadBoard(): Promise<HouseBoard> {
 }
 
 export async function getBoard(fresh = false): Promise<HouseBoard> {
-  const cached = globalRef.__arcHouseBoardV6;
+  const cached = globalRef.__arcHouseBoardV7;
   if (!fresh && cached && Date.now() - cached.at < TTL_MS) return cached.board;
-  if (!fresh && globalRef.__arcHouseFlightV6) return globalRef.__arcHouseFlightV6;
+  if (!fresh && globalRef.__arcHouseFlightV7) return globalRef.__arcHouseFlightV7;
 
   const flight = loadBoard()
     .then((board) => {
-      globalRef.__arcHouseBoardV6 = { at: Date.now(), board };
-      globalRef.__arcHouseFlightV6 = undefined;
+      globalRef.__arcHouseBoardV7 = { at: Date.now(), board };
+      globalRef.__arcHouseFlightV7 = undefined;
       return board;
     })
     .catch((error) => {
-      globalRef.__arcHouseFlightV6 = undefined;
+      globalRef.__arcHouseFlightV7 = undefined;
       throw error;
     });
-  globalRef.__arcHouseFlightV6 = flight;
+  globalRef.__arcHouseFlightV7 = flight;
   return flight;
 }
