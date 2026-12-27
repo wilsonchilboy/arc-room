@@ -1,7 +1,7 @@
 import nonceFactory from "./gradual-nonce.js";
 
 const TENANT_ID = "688b1c42d1f8bff20fcac7a4";
-const TOP_HASH = "2d82f2deed463451967903b5af2934902b3e637c971dd10e4364c91b19079dee";
+const TOP_HASH = "2571b4cbc6cc4e2bfe971dcfd708664ffde24f722d7a4c055d214f1153d0864b";
 const PAGE = 100;
 const MAX_SKIP = 2000;
 const RANK_API = "https://house-rank.vercel.app/api/members";
@@ -57,6 +57,7 @@ type RawUser = {
   displayLocation?: string | null;
   position?: string | null;
   company?: { name?: string | null } | null;
+  companyName?: string | null;
   profileBadge?: { name?: string | null } | null;
   totalContributionPoints?: number | null;
   contributionStatistics?: RawUserStat[] | null;
@@ -64,13 +65,14 @@ type RawUser = {
 type RawRow = {
   point?: number | null;
   userId?: string | null;
+  publicTenantUser?: RawUser | null;
   tenantUser?: RawUser | null;
 };
 
 type CacheSlot = { at: number; board: HouseBoard };
 const globalRef = globalThis as typeof globalThis & {
-  __arcHouseBoardV5?: CacheSlot;
-  __arcHouseFlightV5?: Promise<HouseBoard>;
+  __arcHouseBoardV6?: CacheSlot;
+  __arcHouseFlightV6?: Promise<HouseBoard>;
 };
 
 function sign(url: string): Record<string, string> {
@@ -93,16 +95,21 @@ function sign(url: string): Record<string, string> {
 async function fetchPage(skip: number): Promise<RawRow[]> {
   const qs = new URLSearchParams({
     operationName: "GetTopContributionStatistics",
-    variables: JSON.stringify({ tenantId: TENANT_ID, skip, limit: PAGE }),
+    variables: JSON.stringify({ tenantId: TENANT_ID, skip, limit: PAGE, signedIn: false }),
     extensions: JSON.stringify({
       persistedQuery: { version: 1, sha256Hash: TOP_HASH },
     }),
   });
   const url = `https://community.arc.io/api/graphql?${qs.toString()}`;
   let lastError = "Arc House did not respond";
-  for (let attempt = 0; attempt < 3; attempt++) {
+  for (let attempt = 0; attempt < 4; attempt++) {
     const res = await fetch(url, { headers: sign(url) });
     const text = await res.text();
+    if (res.status === 429) {
+      lastError = "Arc House returned 429";
+      await new Promise((resolve) => setTimeout(resolve, 700 * (attempt + 1)));
+      continue;
+    }
     if (!res.ok) {
       lastError = `Arc House returned ${res.status}`;
       continue;
@@ -116,9 +123,17 @@ async function fetchPage(skip: number): Promise<RawRow[]> {
       if (lastError.includes("maximum offset")) return [];
       continue;
     }
-    return json.data?.contributionStatistics ?? [];
+    return (json.data?.contributionStatistics ?? []).map(normalizeRow);
   }
   throw new Error(lastError);
+}
+
+function normalizeRow(row: RawRow): RawRow {
+  const user = row.tenantUser ?? row.publicTenantUser ?? null;
+  if (user && !user.company?.name && user.companyName) {
+    user.company = { name: user.companyName };
+  }
+  return { ...row, tenantUser: user };
 }
 
 function badgesOf(user: RawUser): HouseBadge[] {
@@ -359,20 +374,20 @@ async function loadBoard(): Promise<HouseBoard> {
 }
 
 export async function getBoard(fresh = false): Promise<HouseBoard> {
-  const cached = globalRef.__arcHouseBoardV5;
+  const cached = globalRef.__arcHouseBoardV6;
   if (!fresh && cached && Date.now() - cached.at < TTL_MS) return cached.board;
-  if (!fresh && globalRef.__arcHouseFlightV5) return globalRef.__arcHouseFlightV5;
+  if (!fresh && globalRef.__arcHouseFlightV6) return globalRef.__arcHouseFlightV6;
 
   const flight = loadBoard()
     .then((board) => {
-      globalRef.__arcHouseBoardV5 = { at: Date.now(), board };
-      globalRef.__arcHouseFlightV5 = undefined;
+      globalRef.__arcHouseBoardV6 = { at: Date.now(), board };
+      globalRef.__arcHouseFlightV6 = undefined;
       return board;
     })
     .catch((error) => {
-      globalRef.__arcHouseFlightV5 = undefined;
+      globalRef.__arcHouseFlightV6 = undefined;
       throw error;
     });
-  globalRef.__arcHouseFlightV5 = flight;
+  globalRef.__arcHouseFlightV6 = flight;
   return flight;
 }
