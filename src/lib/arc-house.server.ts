@@ -72,8 +72,8 @@ type RawRow = {
 
 type CacheSlot = { at: number; board: HouseBoard };
 const globalRef = globalThis as typeof globalThis & {
-  __arcHouseBoardV7?: CacheSlot;
-  __arcHouseFlightV7?: Promise<HouseBoard>;
+  __arcHouseBoardV8?: CacheSlot;
+  __arcHouseFlightV8?: Promise<HouseBoard>;
 };
 
 function sign(url: string): Record<string, string> {
@@ -422,9 +422,17 @@ async function loadBoard(): Promise<HouseBoard> {
     seen.add(key);
     members.push(member);
   }
+  let liveCutoff = Number.POSITIVE_INFINITY;
+  for (const page of pages) {
+    for (const row of page ?? []) {
+      const points = row.tenantUser?.totalContributionPoints ?? row.point ?? 0;
+      if (points > 0 && points < liveCutoff) liveCutoff = points;
+    }
+  }
   for (const row of directory) {
     const key = row.userId?.trim();
-    if (!key || seen.has(key)) continue;
+    const listedPoints = row.points ?? 0;
+    if (!key || seen.has(key) || listedPoints >= liveCutoff) continue;
     const member = fromRank(row, teams);
     if (!member) continue;
     seen.add(key);
@@ -442,20 +450,20 @@ async function loadBoard(): Promise<HouseBoard> {
 }
 
 export async function getBoard(fresh = false): Promise<HouseBoard> {
-  const cached = globalRef.__arcHouseBoardV7;
+  const cached = globalRef.__arcHouseBoardV8;
   if (!fresh && cached && Date.now() - cached.at < TTL_MS) return cached.board;
-  if (!fresh && globalRef.__arcHouseFlightV7) return globalRef.__arcHouseFlightV7;
+  if (!fresh && globalRef.__arcHouseFlightV8) return globalRef.__arcHouseFlightV8;
 
   const flight = loadBoard()
     .then((board) => {
-      globalRef.__arcHouseBoardV7 = { at: Date.now(), board };
-      globalRef.__arcHouseFlightV7 = undefined;
+      globalRef.__arcHouseBoardV8 = { at: Date.now(), board };
+      globalRef.__arcHouseFlightV8 = undefined;
       return board;
     })
     .catch((error) => {
-      globalRef.__arcHouseFlightV7 = undefined;
+      globalRef.__arcHouseFlightV8 = undefined;
       throw error;
     });
-  globalRef.__arcHouseFlightV7 = flight;
+  globalRef.__arcHouseFlightV8 = flight;
   return flight;
 }
